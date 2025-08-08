@@ -52,48 +52,49 @@ def load_models(
     max_length=256,
     dtype=torch.bfloat16,
 ):
+    # 1. Init models on CPU
+    ae = AutoEncoder(
+        resolution=256,
+        in_channels=3,
+        ch=128,
+        out_ch=3,
+        ch_mult=[1, 2, 4, 4],
+        num_res_blocks=2,
+        z_channels=16,
+        scale_factor=0.3611,
+        shift_factor=0.1159,
+    )
+    step1x_params = Step1XParams(
+        in_channels=64,
+        out_channels=64,
+        vec_in_dim=768,
+        context_in_dim=4096,
+        hidden_size=3072,
+        mlp_ratio=4.0,
+        num_heads=24,
+        depth=19,
+        depth_single_blocks=38,
+        axes_dim=[16, 56, 56],
+        theta=10_000,
+        qkv_bias=True,
+    )
+    dit = Step1XEdit(step1x_params)
+
+    # 2. Load weights into CPU models
+    ae = load_state_dict(ae, ae_path, device='cpu')
+    dit = load_state_dict(dit, dit_path, device='cpu')
+
+    # 3. Move to GPU
+    ae = ae.to(dtype=torch.float32, device=device)
+    dit = dit.to(dtype=dtype, device=device)
+
+    # 4. Init Qwen text encoder
     qwen2vl_encoder = Qwen2VLEmbedder(
         qwen2vl_model_path,
         device=device,
         max_length=max_length,
         dtype=dtype,
     )
-
-    with torch.device("meta"):
-        ae = AutoEncoder(
-            resolution=256,
-            in_channels=3,
-            ch=128,
-            out_ch=3,
-            ch_mult=[1, 2, 4, 4],
-            num_res_blocks=2,
-            z_channels=16,
-            scale_factor=0.3611,
-            shift_factor=0.1159,
-        )
-
-        step1x_params = Step1XParams(
-            in_channels=64,
-            out_channels=64,
-            vec_in_dim=768,
-            context_in_dim=4096,
-            hidden_size=3072,
-            mlp_ratio=4.0,
-            num_heads=24,
-            depth=19,
-            depth_single_blocks=38,
-            axes_dim=[16, 56, 56],
-            theta=10_000,
-            qkv_bias=True,
-        )
-        dit = Step1XEdit(step1x_params)
-
-    ae = load_state_dict(ae, ae_path, 'cpu')
-    dit = load_state_dict(
-        dit, dit_path, 'cpu'
-    )
-
-    ae = ae.to(dtype=torch.float32)
 
     return ae, dit, qwen2vl_encoder
 
@@ -123,6 +124,7 @@ class ImageGenerator:
         lora=None,
     ) -> None:
         self.device = torch.device(device)
+        assert self.device.type == 'cuda', "FlashAttention requires a CUDA device!"
         self.ae, self.dit, self.llm_encoder = load_models(
             dit_path=dit_path,
             ae_path=ae_path,
@@ -133,6 +135,7 @@ class ImageGenerator:
         )
         if not quantized:
             self.dit = self.dit.to(dtype=torch.bfloat16)
+            self.dit = self.dit.to(device=self.device)
         else:
             self.dit = self.dit.to(dtype=torch.float8_e4m3fn)
         if not offload:
@@ -465,7 +468,7 @@ def main():
     image_edit = ImageGenerator(
         ae_path=os.path.join(args.model_path, 'vae.safetensors'),
         dit_path=os.path.join(args.model_path, "step1x-edit-i1258.safetensors"),
-        qwen2vl_model_path=os.path.join(args.model_path, 'Qwen2.5-VL-7B-Instruct'),
+        qwen2vl_model_path="Qwen/Qwen2.5-VL-7B-Instruct",
         max_length=640,
         quantized=args.quantized,
         offload=args.offload,
